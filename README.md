@@ -1,5 +1,9 @@
 # InterviewIQ
+## 🚀 Live Demo
 
+[Click here to try InterviewIQ](https://interviewiq-kavya-2026.streamlit.app/)
+
+---
 InterviewIQ is a beginner-friendly, role-based interview practice app. It runs in the browser with Python and Streamlit, and generates one question at a time with Google's Gemini API.
 
 Choose a career domain, specialization, difficulty, and interview length of 5, 10, or 15 questions. Programming rounds include conceptual, coding, scenario-based, and problem-solving questions. Engineering and data roles can include technical or numerical questions, while business and professional roles focus on situational and behavioral questions. Coding questions include a problem statement, sample input/output, and constraints. Answers stay in the browser session.
