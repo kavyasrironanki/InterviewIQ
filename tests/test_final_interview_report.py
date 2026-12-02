@@ -291,6 +291,39 @@ class FinalInterviewReportTests(unittest.TestCase):
         self.assertIn("quota", str(error.exception).lower())
         self.assertNotIn("test-key", str(error.exception))
 
+    def test_final_report_logs_provider_error_with_credentials_redacted(self):
+        class BadRequestError(Exception):
+            code = 400
+            status = "INVALID_ARGUMENT"
+
+        api_key = "AIzaSyTestCredentialThatMustNotAppearInLogs1234567890"
+        client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=Mock(
+                    side_effect=BadRequestError(
+                        f"invalid schema; api_key={api_key}; password=hidden-secret"
+                    )
+                )
+            )
+        )
+
+        with patch("interviewiq.gemini.get_api_key", return_value=api_key), patch(
+            "interviewiq.gemini._create_client", return_value=client
+        ), patch("interviewiq.gemini.errors.ClientError", BadRequestError):
+            with self.assertLogs("interviewiq.gemini", level="ERROR") as captured:
+                with self.assertRaises(GeminiServiceError):
+                    generate_final_interview_report(
+                        [{"id": "q1", "prompt": "Question?"}],
+                        {"q1": "Answer"},
+                        "python",
+                    )
+
+        logged_output = "\n".join(captured.output)
+        self.assertIn("INVALID_ARGUMENT", logged_output)
+        self.assertIn("invalid schema", logged_output)
+        self.assertNotIn(api_key, logged_output)
+        self.assertNotIn("hidden-secret", logged_output)
+
     def test_submission_signature_changes_when_an_answer_changes(self):
         questions = [{"id": "q1", "prompt": "Question?", "question_type": "conceptual"}]
         original = interview_signature("python", questions, {"q1": "First answer"})

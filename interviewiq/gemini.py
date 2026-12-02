@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from difflib import SequenceMatcher
 from typing import Literal, Sequence
@@ -21,6 +22,9 @@ from interviewiq.config import (
     get_role_mode,
 )
 from interviewiq.questions import get_question_type
+
+
+logger = logging.getLogger(__name__)
 
 
 class GeminiError(Exception):
@@ -128,10 +132,35 @@ class FinalInterviewReport(BaseModel):
 
 
 def _sanitize_message(text: str, api_key: str | None = None) -> str:
-    """Remove any accidental appearance of the API key from error details."""
+    """Redact credentials before writing provider error details to logs."""
     if api_key and api_key in text:
-        return text.replace(api_key, "[REDACTED]")
-    return text
+        text = text.replace(api_key, "[REDACTED]")
+
+    text = re.sub(
+        r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret|authorization)(\s*[:=]\s*)['\"]?([^,\s'\"&}]+)",
+        r"\1\2[REDACTED]",
+        text,
+    )
+    text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", text)
+    return re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[REDACTED]", text)
+
+
+def _log_final_report_error(
+    model_name: str, exc: Exception, api_key: str
+) -> None:
+    """Log provider diagnostics without emitting credentials or response content."""
+    code = _sanitize_message(str(getattr(exc, "code", "")), api_key) or "n/a"
+    status = _sanitize_message(str(getattr(exc, "status", "")), api_key) or "n/a"
+    message = _sanitize_message(str(exc), api_key)
+    logger.error(
+        "Gemini final report attempt failed (model=%s, error_type=%s, code=%s, "
+        "status=%s): %s",
+        model_name,
+        type(exc).__name__,
+        code,
+        status,
+        message,
+    )
 
 
 def get_api_key() -> str:
@@ -769,6 +798,7 @@ def generate_final_interview_report(
                 ]
             return report_data
         except errors.ClientError as exc:
+            _log_final_report_error(model_name, exc, api_key)
             code = getattr(exc, "code", None)
             status = (getattr(exc, "status", None) or "").upper()
             detail = _sanitize_message(str(exc), api_key).lower()
@@ -787,11 +817,14 @@ def generate_final_interview_report(
                 "Gemini could not create the final report right now. Please retry in a moment."
             ) from exc
         except errors.ServerError as exc:
+            _log_final_report_error(model_name, exc, api_key)
             last_error = exc
             continue
-        except GeminiError:
+        except GeminiError as exc:
+            _log_final_report_error(model_name, exc, api_key)
             raise
         except Exception as exc:
+            _log_final_report_error(model_name, exc, api_key)
             last_error = exc
             continue
 

@@ -85,6 +85,7 @@ GEMINI_API_KEY = "your-key"
 ```
 
 Never commit this file. It is excluded by `.gitignore`. The app shows a helpful message if the key is missing or Gemini's quota is reached.
+If final-report generation fails unexpectedly, sanitized provider diagnostics are written to the Streamlit server logs; credentials are redacted.
 
 ## How a round works
 
