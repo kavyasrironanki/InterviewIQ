@@ -21,7 +21,7 @@ from interviewiq.config import (
     get_evaluation_criteria,
     get_role_mode,
 )
-from interviewiq.questions import get_question_type
+from interviewiq.questions import get_fallback_question, get_question_type
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,10 @@ class GeminiServiceError(GeminiError):
 
 class GeminiInputError(GeminiError):
     """Raised when an answer cannot be evaluated, such as a blank response."""
+
+
+class _InvalidGeneratedQuestion(GeminiServiceError):
+    """Raised when Gemini's question response cannot be safely used."""
 
 
 class GeneratedQuestion(BaseModel):
@@ -234,6 +238,8 @@ def _build_prompts(
         f"Required question type: {question_type}\n"
         f"Question number in round: {question_number}"
         f"{previous_block}\n\n"
+        "Set question_type to exactly the required question type; do not substitute "
+        "a related type or a broad role label. "
         "For coding questions, write a self-contained problem statement and include a "
         "realistic sample input, its expected output, and relevant constraints. Do not "
         "include a solution. Only use coding when the selected role is programming-focused. "
@@ -263,18 +269,59 @@ def _parse_response(response: types.GenerateContentResponse) -> GeneratedQuestio
     if isinstance(parsed, GeneratedQuestion):
         return parsed
 
-    raw_text = (getattr(response, "text", None) or "").strip()
-    if not raw_text:
-        raise GeminiServiceError(
-            "Gemini returned an empty response. Please try again or use a built-in question."
+    if isinstance(parsed, BaseModel):
+        data = parsed.model_dump()
+    elif isinstance(parsed, dict):
+        data = parsed
+    else:
+        raw_text = (getattr(response, "text", None) or "").strip()
+        if not raw_text:
+            raise _InvalidGeneratedQuestion(
+                "Gemini returned an empty response. Please retry or use a built-in question."
+            )
+        fenced_json = re.fullmatch(
+            r"```(?:json)?\s*(.*?)\s*```", raw_text, flags=re.IGNORECASE | re.DOTALL
+        )
+        if fenced_json:
+            raw_text = fenced_json.group(1).strip()
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise _InvalidGeneratedQuestion(
+                "Gemini returned an unexpected format. Please retry or use a built-in question."
+            ) from exc
+
+    if not isinstance(data, dict):
+        raise _InvalidGeneratedQuestion(
+            "Gemini returned an unexpected format. Please retry or use a built-in question."
+        )
+
+    normalized_data = dict(data)
+    raw_question_type = normalized_data.get("question_type")
+    if isinstance(raw_question_type, str):
+        normalized_type = re.sub(
+            r"[\s_]+", "-", raw_question_type.strip().casefold()
+        )
+        aliases = {
+            "behavioral-question": "behavioral",
+            "coding-problem": "coding",
+            "coding-question": "coding",
+            "conceptual-question": "conceptual",
+            "numerical-question": "numerical",
+            "problem-solving-question": "problem-solving",
+            "scenario-question": "scenario",
+            "situational-question": "situational",
+            "technical-question": "technical",
+        }
+        normalized_data["question_type"] = aliases.get(
+            normalized_type, normalized_type
         )
 
     try:
-        data = json.loads(raw_text)
-        return GeneratedQuestion.model_validate(data)
-    except (json.JSONDecodeError, ValidationError) as exc:
-        raise GeminiServiceError(
-            "Gemini returned an unexpected format. Please try again or use a built-in question."
+        return GeneratedQuestion.model_validate(normalized_data)
+    except ValidationError as exc:
+        raise _InvalidGeneratedQuestion(
+            "Gemini returned an unexpected format. Please retry or use a built-in question."
         ) from exc
 
 
@@ -289,6 +336,9 @@ def generate_interview_question(
     """Generate one interview question and talking points using Gemini."""
     api_key = get_api_key()
     client = _create_client(api_key)
+    expected_type = get_question_type(
+        category_id, question_number, role_name, role_style
+    )
     system_instruction, user_prompt = _build_prompts(
         category_id=category_id,
         difficulty_id=difficulty_id,
@@ -298,14 +348,18 @@ def generate_interview_question(
         role_style=role_style,
     )
 
+    response_schema = GeneratedQuestion.model_json_schema()
+    response_schema["properties"]["question_type"]["enum"] = [expected_type]
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         temperature=0.8,
         response_mime_type="application/json",
-        response_schema=GeneratedQuestion,
+        response_schema=response_schema,
     )
 
     last_error: Exception | None = None
+    last_output_error: _InvalidGeneratedQuestion | None = None
+    output_retry_used = False
     for model_name in GEMINI_MODELS:
         try:
             response = client.models.generate_content(
@@ -315,21 +369,22 @@ def generate_interview_question(
             )
             generated = _parse_response(response)
             prompt_text = generated.prompt.strip()
-            notes = [note.strip() for note in generated.notes if note and note.strip()]
+            notes = [
+                note.strip()
+                for note in generated.notes
+                if isinstance(note, str) and note.strip()
+            ]
             constraints = [
                 constraint.strip()
                 for constraint in generated.constraints
-                if constraint and constraint.strip()
+                if isinstance(constraint, str) and constraint.strip()
             ]
             if not prompt_text:
-                raise GeminiServiceError(
+                raise _InvalidGeneratedQuestion(
                     "Gemini returned a blank question. Please try again or use a built-in question."
                 )
-            expected_type = get_question_type(
-                category_id, question_number, role_name, role_style
-            )
             if generated.question_type != expected_type:
-                raise GeminiServiceError(
+                raise _InvalidGeneratedQuestion(
                     "Gemini returned the wrong question type. Please retry or use a built-in question."
                 )
             if expected_type == "coding" and not (
@@ -337,11 +392,11 @@ def generate_interview_question(
                 and generated.expected_output.strip()
                 and constraints
             ):
-                raise GeminiServiceError(
+                raise _InvalidGeneratedQuestion(
                     "Gemini returned an incomplete coding question. Please retry or use a built-in question."
                 )
             if _is_similar_to_previous(prompt_text, previous_prompts):
-                raise GeminiServiceError(
+                raise _InvalidGeneratedQuestion(
                     "Gemini returned a question too similar to one already asked. Please retry or use a built-in question."
                 )
             if not notes:
@@ -357,6 +412,13 @@ def generate_interview_question(
                 "role_name": role_name or get_category(category_id).name,
                 "source": "gemini",
             }
+        except _InvalidGeneratedQuestion as exc:
+            last_output_error = exc
+            if not output_retry_used:
+                output_retry_used = True
+                last_error = exc
+                continue
+            break
         except errors.ClientError as exc:
             code = getattr(exc, "code", None)
             status = (getattr(exc, "status", None) or "").upper()
@@ -384,6 +446,16 @@ def generate_interview_question(
         except Exception as exc:
             last_error = exc
             continue
+
+    if last_output_error is not None:
+        return get_fallback_question(
+            category=category_id,
+            difficulty=difficulty_id,
+            number=question_number,
+            used_prompts=list(previous_prompts),
+            role_name=role_name,
+            role_style=role_style,
+        )
 
     raise GeminiServiceError(
         "Gemini is temporarily busy or unreachable. Please try again in a moment, "

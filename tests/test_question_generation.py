@@ -109,6 +109,113 @@ class QuestionGenerationTests(unittest.TestCase):
                 )
                 self.assertEqual(result["question_type"], expected_type)
                 self.assertEqual(result["source"], "gemini")
+                response_schema = client.models.generate_content.call_args.kwargs[
+                    "config"
+                ].response_schema
+                self.assertEqual(
+                    response_schema["properties"]["question_type"]["enum"],
+                    [expected_type],
+                )
+
+    def test_wrong_type_is_retried_and_valid_response_is_used(self):
+        wrong_type = GeneratedQuestion(
+            question_type="conceptual",
+            prompt="Explain a Python concept.",
+            notes=["Explain the concept.", "Give an example.", "Discuss tradeoffs."],
+        )
+        correct_type = GeneratedQuestion(
+            question_type="coding",
+            prompt="Write a function that returns the largest value in a list.",
+            notes=["Handle an empty list.", "Compare values.", "Explain complexity."],
+            sample_input="[2, 5, 1]",
+            expected_output="5",
+            constraints=["The list may contain negative integers."],
+        )
+        generate_content = unittest.mock.Mock(
+            side_effect=[
+                SimpleNamespace(parsed=wrong_type),
+                SimpleNamespace(parsed=correct_type),
+            ]
+        )
+        client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+
+        with patch("interviewiq.gemini.get_api_key", return_value="test-key"), patch(
+            "interviewiq.gemini._create_client", return_value=client
+        ):
+            result = generate_interview_question("python", "beginner", 2)
+
+        self.assertEqual(generate_content.call_count, 2)
+        self.assertEqual(result["question_type"], "coding")
+        self.assertEqual(result["source"], "gemini")
+
+    def test_repeated_wrong_type_uses_matching_builtin_fallback(self):
+        wrong_type = GeneratedQuestion(
+            question_type="conceptual",
+            prompt="Explain a Python concept.",
+            notes=["Explain the concept.", "Give an example.", "Discuss tradeoffs."],
+        )
+        generate_content = unittest.mock.Mock(
+            return_value=SimpleNamespace(parsed=wrong_type)
+        )
+        client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+
+        with patch("interviewiq.gemini.get_api_key", return_value="test-key"), patch(
+            "interviewiq.gemini._create_client", return_value=client
+        ):
+            result = generate_interview_question("python", "beginner", 2)
+
+        self.assertEqual(generate_content.call_count, 2)
+        self.assertEqual(result["question_type"], "coding")
+        self.assertEqual(result["source"], "fallback")
+        self.assertTrue(result["sample_input"])
+        self.assertTrue(result["expected_output"])
+        self.assertTrue(result["constraints"])
+
+    def test_unexpected_format_falls_back_after_one_retry(self):
+        generate_content = unittest.mock.Mock(
+            side_effect=[
+                SimpleNamespace(text="not JSON"),
+                SimpleNamespace(text="still not JSON"),
+            ]
+        )
+        client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+
+        with patch("interviewiq.gemini.get_api_key", return_value="test-key"), patch(
+            "interviewiq.gemini._create_client", return_value=client
+        ):
+            result = generate_interview_question("python", "beginner", 2)
+
+        self.assertEqual(generate_content.call_count, 2)
+        self.assertEqual(result["question_type"], "coding")
+        self.assertEqual(result["source"], "fallback")
+
+    def test_normalizes_unambiguous_question_type_alias(self):
+        generated = {
+            "question_type": " Problem Solving ",
+            "prompt": "Describe how you would clean an inconsistent data set.",
+            "notes": ["Clarify requirements.", "Plan the process.", "Validate results."],
+        }
+        client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=unittest.mock.Mock(
+                    return_value=SimpleNamespace(parsed=generated)
+                )
+            )
+        )
+
+        with patch("interviewiq.gemini.get_api_key", return_value="test-key"), patch(
+            "interviewiq.gemini._create_client", return_value=client
+        ):
+            result = generate_interview_question("python", "beginner", 4)
+
+        self.assertEqual(result["question_type"], "problem-solving")
+        self.assertEqual(result["source"], "gemini")
 
     def test_domain_specific_and_custom_role_generation_modes(self):
         finance_questions = get_questions("finance_accounting", "intermediate")
