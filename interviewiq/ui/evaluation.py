@@ -11,12 +11,14 @@ def render_final_report(
 ) -> None:
     """Render the overall score and detailed feedback for a complete interview."""
     follow_up_answers = follow_up_answers or {}
-    score = max(0, min(100, int(report["overall_score"])))
+    raw_score = report.get("overall_score")
+    score = max(0, min(100, int(raw_score))) if raw_score is not None else 0
+    score_label = str(score) if raw_score is not None else "N/A"
     st.markdown(
         f"""
         <section class="iq-report-hero">
           <div class="iq-score-ring" style="--iq-score-angle:{score * 3.6}deg">
-            <span>{score}</span>
+            <span>{score_label}</span>
           </div>
           <div>
             <p class="iq-report-label">YOUR INTERVIEW SCORE</p>
@@ -28,23 +30,39 @@ def render_final_report(
         unsafe_allow_html=True,
     )
     st.caption(
-        "The overall score is the average of all question scores. Unanswered questions count as zero."
+        report.get(
+            "score_method",
+            "The overall score is the average of all question scores. Unanswered questions count as zero.",
+        )
     )
+    if report.get("feedback_source") == "local":
+        st.info(
+            "Gemini narrative feedback is not included. This report uses local keyword "
+            "coverage and reference notes; it does not assess correctness or meaning."
+        )
+    elif report.get("feedback_source") == "gemini":
+        st.caption("Narrative feedback is Gemini-generated; scores remain locally calculated.")
 
     question_feedback = report["question_feedback"]
     st.markdown("#### Question scores")
-    st.bar_chart(
-        {
-            "Question": [
-                f"Q{item['question_number']}" for item in question_feedback
-            ],
-            "Score": [item["score"] for item in question_feedback],
-        },
-        x="Question",
-        y="Score",
-        height=250,
-        color="#087f75",
-    )
+    scorable_questions = [
+        item for item in question_feedback if item.get("score") is not None
+    ]
+    if scorable_questions:
+        st.bar_chart(
+            {
+                "Question": [
+                    f"Q{item['question_number']}" for item in scorable_questions
+                ],
+                "Score": [item["score"] for item in scorable_questions],
+            },
+            x="Question",
+            y="Score",
+            height=250,
+            color="#087f75",
+        )
+    else:
+        st.caption("No question scores are available because no reference notes could be scored.")
 
     score_dimensions = (
         ("Correctness", "correctness_score"),
@@ -53,22 +71,40 @@ def render_final_report(
         ("Communication", "communication_score"),
     )
     st.markdown("#### Performance by skill")
-    st.bar_chart(
-        {
-            "Skill": [label for label, _ in score_dimensions],
-            "Average score": [
-                round(
-                    sum(item[field] for item in question_feedback)
-                    / len(question_feedback)
-                )
-                for _, field in score_dimensions
-            ],
-        },
-        x="Skill",
-        y="Average score",
-        height=230,
-        color="#4d6bc5",
-    )
+    available_dimensions = [
+        (label, field)
+        for label, field in score_dimensions
+        if any(item.get(field) is not None for item in question_feedback)
+    ]
+    if available_dimensions:
+        st.bar_chart(
+            {
+                "Skill": [label for label, _ in available_dimensions],
+                "Average score": [
+                    round(
+                        sum(
+                            item[field]
+                            for item in question_feedback
+                            if item.get(field) is not None
+                        )
+                        / sum(
+                            item.get(field) is not None
+                            for item in question_feedback
+                        )
+                    )
+                    for _, field in available_dimensions
+                ],
+            },
+            x="Skill",
+            y="Average score",
+            height=230,
+            color="#4d6bc5",
+        )
+    else:
+        st.caption(
+            "Correctness, relevance, completeness, and communication are not scored "
+            "by the local keyword-coverage method."
+        )
 
     strengths, mistakes = st.columns(2)
     with strengths:
@@ -104,6 +140,8 @@ def render_final_report(
         feedback = feedback_by_number[number]
         score_label = (
             f"{feedback['score']}/100"
+            if feedback["answered"] and feedback.get("score") is not None
+            else "Answered · not scored"
             if feedback["answered"]
             else "Unanswered · 0/100"
         )
@@ -116,19 +154,45 @@ def render_final_report(
             else:
                 st.write(answer or "_Not answered._")
 
-            st.metric("Question score", f"{feedback['score']}/100")
+            question_score = feedback.get("score")
+            st.metric(
+                "Question score",
+                f"{question_score}/100"
+                if question_score is not None
+                else "Not scored",
+            )
             score_columns = st.columns(4)
             score_columns[0].metric(
-                "Correctness", f"{feedback['correctness_score']}/100"
+                "Correctness",
+                (
+                    f"{feedback['correctness_score']}/100"
+                    if feedback.get("correctness_score") is not None
+                    else "Not scored"
+                ),
             )
             score_columns[1].metric(
-                "Relevance", f"{feedback['relevance_score']}/100"
+                "Relevance",
+                (
+                    f"{feedback['relevance_score']}/100"
+                    if feedback.get("relevance_score") is not None
+                    else "Not scored"
+                ),
             )
             score_columns[2].metric(
-                "Completeness", f"{feedback['completeness_score']}/100"
+                "Completeness",
+                (
+                    f"{feedback['completeness_score']}/100"
+                    if feedback.get("completeness_score") is not None
+                    else "Not scored"
+                ),
             )
             score_columns[3].metric(
-                "Communication", f"{feedback['communication_score']}/100"
+                "Communication",
+                (
+                    f"{feedback['communication_score']}/100"
+                    if feedback.get("communication_score") is not None
+                    else "Not scored"
+                ),
             )
             st.write(feedback["feedback"])
             st.markdown("**Role-specific assessment**")
@@ -160,7 +224,11 @@ def render_final_report(
                     follow_up_answers.get(question["id"]) or ""
                 ).strip()
                 st.write(follow_up_answer or "_Not answered._")
-                st.metric("Follow-up score", f"{feedback['follow_up_score']}/100")
+                st.metric(
+                    "Follow-up completion",
+                    "Submitted" if feedback["follow_up_answered"] else "Not submitted",
+                )
+                st.caption("Completion only; follow-up content is not locally graded.")
                 st.write(feedback["follow_up_feedback"])
 
             with st.container(border=True, key=f"iq-report-improvement-{number}"):
@@ -170,7 +238,10 @@ def render_final_report(
                 )
                 st.markdown("**Improved model answer**")
                 if question.get("question_type") == "coding":
-                    st.code(feedback["improved_model_answer"], language="python")
+                    if feedback.get("improved_answer_is_code", True):
+                        st.code(feedback["improved_model_answer"], language="python")
+                    else:
+                        st.write(feedback["improved_model_answer"])
                     st.markdown("**Logic, edge cases, and complexity**")
                     st.write(feedback["improved_answer_explanation"])
                 else:
